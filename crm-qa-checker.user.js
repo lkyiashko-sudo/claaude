@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CRM QA Checker
 // @namespace    http://tampermonkey.net/
-// @version      3.0
+// @version      4.0
 // @description  QA перевірка CRM темплейтів: теги, subject, текст, арти з Jira
 // @author       QA Team
 // @match        https://thiscrm.co/admin/crm/email/edit/*
@@ -12,6 +12,7 @@
 // @grant        GM_addStyle
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @connect      thiscrm.co
 // @connect      jira7.l0l0.co
 // ==/UserScript==
 
@@ -41,13 +42,14 @@
         return parseTags(a).join(',') === parseTags(b).join(',');
     }
 
-    // Strip [CRM_MACRO:...] and {placeholder} and emojis for comparison
-    function stripPlaceholders(str) {
+    // Remove ALL macro keys [KEY:...] and {placeholder} and emojis before comparison.
+    // This handles: [USERNAME_RU:%name_ru%, 1| 1], [CURRENCY_HTML:EUR,20 €|GBP,20 £], {username}, etc.
+    function stripMacros(str) {
         return (str || '')
-            .replace(/\[[^\]]+\]/g, '')
-            .replace(/\{[^}]+\}/g, '')
-            .replace(/[\u{1F300}-\u{1FAFF}]/gu, '')
-            .replace(/[☀-⟿]/g, '')
+            .replace(/\[[^\]]+\]/g, '')             // [ANY_KEY:value]
+            .replace(/\{[^}]+\}/g, '')               // {placeholder}
+            .replace(/[\u{1F000}-\u{1FFFF}]/gu, '') // emoji range 1
+            .replace(/[☀-⟿]/g, '')          // emoji range 2 (symbols)
             .replace(/\s+/g, ' ')
             .trim();
     }
@@ -65,11 +67,6 @@
     // ================================================================
     //  DOCUMENT BLOCK PARSER
     // ================================================================
-    // Supports format:
-    //   ::Tags: value
-    //   ::Subject: value
-    //   ::text: multiline until ======= or end
-    //   ======= (block separator)
 
     function parseDocBlocks(raw) {
         const blocks = raw.split(/={3,}/).map(b => b.trim()).filter(Boolean);
@@ -98,7 +95,6 @@
             }
             flush();
 
-            // Extract day from ::segment field
             obj._day = parseDayFromText(obj.segment || '');
             return obj;
         });
@@ -117,54 +113,36 @@
         return 'unknown';
     }
 
-    function getCKEditorText(instanceName) {
-        // Try CKEDITOR global instances
+    function getCKEditorHtml() {
+        // Try CKEDITOR global — iterate all instances, pick largest body
         if (window.CKEDITOR) {
-            if (CKEDITOR.instances[instanceName]) {
-                return stripHtml(CKEDITOR.instances[instanceName].getData());
-            }
-            // Try any instance that matches
+            let best = '';
             for (const key of Object.keys(CKEDITOR.instances)) {
-                if (key.toLowerCase().includes(instanceName.toLowerCase())) {
-                    return stripHtml(CKEDITOR.instances[key].getData());
-                }
+                const data = CKEDITOR.instances[key].getData() || '';
+                if (data.length > best.length) best = data;
             }
-            // Return first instance as fallback
-            const keys = Object.keys(CKEDITOR.instances);
-            if (keys.length > 0) {
-                return stripHtml(CKEDITOR.instances[keys[0]].getData());
-            }
+            if (best) return best;
         }
-        // Fallback: find CKEditor iframe
-        const iframes = document.querySelectorAll('iframe.cke_wysiwyg_frame');
-        for (const f of iframes) {
-            const html = f.contentDocument?.body?.innerHTML;
-            if (html && html.length > 50) return stripHtml(html);
-        }
-        return '';
-    }
-
-    function getCKEditorHtml(instanceName) {
-        if (window.CKEDITOR) {
-            if (CKEDITOR.instances[instanceName]) return CKEDITOR.instances[instanceName].getData();
-            const keys = Object.keys(CKEDITOR.instances);
-            if (keys.length > 0) return CKEDITOR.instances[keys[0]].getData();
-        }
-        const iframes = document.querySelectorAll('iframe.cke_wysiwyg_frame');
-        for (const f of iframes) {
+        // Fallback: CKEditor iframe
+        for (const f of document.querySelectorAll('iframe.cke_wysiwyg_frame')) {
             const html = f.contentDocument?.body?.innerHTML;
             if (html && html.length > 50) return html;
         }
         return '';
     }
 
-    function extractArtFilenameFromHtml(html) {
-        // Look for image src containing common art patterns
-        const matches = [...(html.matchAll(/<img[^>]+src="([^"]+)"/gi))];
-        for (const m of matches) {
-            const src = m[1];
-            if (/ftd/i.test(src)) return src;
-        }
+    // Extract the main art image URL from CKEditor HTML.
+    // CKEditor stores original URL in data-cke-saved-src, which is more reliable than src.
+    function extractArtUrlFromHtml(html) {
+        // Try data-cke-saved-src first
+        const m1 = html.match(/data-cke-saved-src="(https?:\/\/thiscrm\.co\/[^"]+\.(?:png|jpg|jpeg|gif|webp))"/i);
+        if (m1) return m1[1];
+        // Fallback to src with thiscrm.co upload path
+        const m2 = html.match(/src="(https?:\/\/thiscrm\.co\/upload\/[^"]+\.(?:png|jpg|jpeg|gif|webp))"/i);
+        if (m2) return m2[1];
+        // Last resort: any img src in body
+        const m3 = html.match(/<img[^>]+src="(https?:\/\/[^"]+\.(?:png|jpg|jpeg|gif|webp))"/i);
+        if (m3) return m3[1];
         return null;
     }
 
@@ -172,23 +150,23 @@
         const name = document.querySelector('#name')?.value || '';
         const tags = document.querySelector('#email_tags')?.value || '';
         const subject = document.querySelector('#subject_en')?.value || '';
-        const bodyHtml = getCKEditorHtml('body_en');
+        const bodyHtml = getCKEditorHtml();
         const bodyText = stripHtml(bodyHtml);
-        const artSrc = extractArtFilenameFromHtml(bodyHtml);
-        return { name, tags, subject, bodyText, artSrc };
+        const artUrl = extractArtUrlFromHtml(bodyHtml);
+        return { name, tags, subject, bodyText, bodyHtml, artUrl };
     }
 
     function readPushPage() {
         const name = document.querySelector('#name')?.value || '';
-        // Push tags may be #tags or inside #w_tags
         const tags =
             document.querySelector('#tags')?.value ||
             document.querySelector('input[name="tags"]')?.value ||
             document.querySelector('#w_tags input')?.value || '';
         const title = document.querySelector('#title_en')?.value || '';
         const imgName = document.querySelector('#img_name')?.value || '';
-        const message = getCKEditorText('message_en') ||
-            document.querySelector('#message_en')?.value || '';
+        // Push body: try CKEditor, then raw textarea
+        const bodyHtml = getCKEditorHtml();
+        const message = bodyHtml ? stripHtml(bodyHtml) : (document.querySelector('#message_en')?.value || '');
         return { name, tags, title, message, imgName };
     }
 
@@ -202,7 +180,8 @@
     function readTelegramPage() {
         const name = document.querySelector('#name')?.value || '';
         const tags = document.querySelector('#tags')?.value || document.querySelector('input[name="tags"]')?.value || '';
-        const text = getCKEditorText('text_en') || document.querySelector('#text_en')?.value || '';
+        const bodyHtml = getCKEditorHtml();
+        const text = bodyHtml ? stripHtml(bodyHtml) : (document.querySelector('#text_en')?.value || '');
         const imgName = document.querySelector('#img_name')?.value || '';
         return { name, tags, text, imgName };
     }
@@ -235,36 +214,14 @@
         return { label: 'Tags', status: ok ? 'pass' : 'fail', crm: crmTags, doc: docTags };
     }
 
-    function chkText(crmText, docText, label) {
-        const crmNorm = stripPlaceholders(crmText).toLowerCase();
-        const docNorm = stripPlaceholders(docText).toLowerCase();
-
-        // Split doc into sentences, check each in CRM
-        const sentences = docNorm
-            .split(/[.!?\n]/)
-            .map(s => s.replace(/\s+/g, ' ').trim())
-            .filter(s => s.length >= 12);
-
-        const details = sentences.map(s => {
-            // Check first 25 chars as anchor (robust against minor formatting diffs)
-            const anchor = s.slice(0, 25);
-            return { phrase: s.slice(0, 70), found: crmNorm.includes(anchor) };
-        });
-
-        const passed = details.filter(d => d.found).length;
-        const total = details.length;
-        const status = total === 0 ? 'warn' : passed === total ? 'pass' : passed >= total * 0.7 ? 'warn' : 'fail';
-
-        return { label, status, note: `${passed}/${total} фраз знайдено`, details };
-    }
-
+    // Compare subject/title, skipping all [KEY:...] and {placeholder} macros.
     function chkSubject(crmVal, docVal, label) {
-        const crmNorm = stripPlaceholders(crmVal).toLowerCase();
-        const docNorm = stripPlaceholders(docVal).toLowerCase();
+        const crmClean = stripMacros(crmVal).toLowerCase();
+        const docClean = stripMacros(docVal).toLowerCase();
 
-        // Extract meaningful words (>3 chars) from doc and check in CRM
-        const docWords = docNorm.split(/\s+/).filter(w => w.length > 3);
-        const missing = docWords.filter(w => !crmNorm.includes(w));
+        // Extract meaningful words (>3 chars) from doc after stripping macros
+        const docWords = docClean.split(/[\s,]+/).filter(w => w.length > 3);
+        const missing = docWords.filter(w => !crmClean.includes(w));
         const status = missing.length === 0 ? 'pass' : missing.length <= 1 ? 'warn' : 'fail';
 
         return {
@@ -272,22 +229,107 @@
             status,
             crm: crmVal,
             doc: docVal,
-            note: missing.length > 0 ? `Не знайдено: ${missing.join(', ')}` : null,
+            note: missing.length > 0
+                ? `Не знайдено слова: ${missing.join(', ')} (порівняння без макросів)`
+                : 'Ключові слова збігаються (макроси пропущені)',
         };
     }
 
+    // Compare body text sentence by sentence, stripping ALL macros from both sides.
+    function chkText(crmText, docText, label) {
+        const crmClean = stripMacros(crmText).toLowerCase();
+        const docClean = stripMacros(docText).toLowerCase();
+
+        // Split doc text into sentences
+        const sentences = docClean
+            .split(/[.!?\n]/)
+            .map(s => s.replace(/\s+/g, ' ').trim())
+            .filter(s => s.length >= 10);
+
+        if (!sentences.length) {
+            return { label, status: 'warn', note: 'Не вдалось розбити текст на речення' };
+        }
+
+        const details = sentences.map(s => {
+            // Use first 25 chars as anchor — robust to minor formatting diffs
+            const anchor = s.slice(0, 25).replace(/\s+/g, ' ').trim();
+            return { phrase: s.slice(0, 75), found: crmClean.includes(anchor) };
+        });
+
+        const passed = details.filter(d => d.found).length;
+        const total = details.length;
+        const status = passed === total ? 'pass' : passed >= total * 0.7 ? 'warn' : 'fail';
+
+        return {
+            label,
+            status,
+            note: `${passed}/${total} речень знайдено (макроси ${passed < total ? '[KEY:...] / {placeholder}' : ''} пропущені)`,
+            details,
+        };
+    }
+
+    // Push only: compare img_name field with expected FTD-2(day).png
     function chkArtFilename(crmVal, day, template) {
-        if (!crmVal) return { label: 'Art filename', status: 'warn', note: 'Арт не знайдено на сторінці' };
+        if (!crmVal) return { label: 'Art filename', status: 'warn', note: 'Поле img_name порожнє' };
         const expected = template.replace('{day}', day);
         const ok = crmVal.toLowerCase().includes(expected.toLowerCase());
-        return { label: 'Art filename', status: ok ? 'pass' : 'fail', crm: crmVal, doc: expected };
+        return { label: 'Art filename', status: ok ? 'pass' : 'fail', crm: crmVal, doc: expected + '.png' };
+    }
+
+    // ================================================================
+    //  IMAGE HASH COMPARISON (Email art)
+    // ================================================================
+
+    function fetchArrayBuffer(url) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url,
+                responseType: 'arraybuffer',
+                withCredentials: true,
+                onload: r => resolve(r.response),
+                onerror: () => reject(`Не вдалось завантажити: ${url}`),
+            });
+        });
+    }
+
+    async function sha256hex(buffer) {
+        const hashBuf = await crypto.subtle.digest('SHA-256', buffer);
+        return Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function chkArtHash(crmArtUrl, jiraArtUrl, jiraFilename) {
+        if (!crmArtUrl) return { label: 'Art (хеш)', status: 'warn', note: 'Арт не знайдено в темплейті' };
+        if (!jiraArtUrl) return { label: 'Art (хеш)', status: 'skip', note: 'Jira арт не передано' };
+
+        try {
+            const [crmBuf, jiraBuf] = await Promise.all([
+                fetchArrayBuffer(crmArtUrl),
+                fetchArrayBuffer(jiraArtUrl),
+            ]);
+
+            const [crmHash, jiraHash] = await Promise.all([sha256hex(crmBuf), sha256hex(jiraBuf)]);
+            const ok = crmHash === jiraHash;
+
+            return {
+                label: 'Art (SHA-256)',
+                status: ok ? 'pass' : 'fail',
+                crm: crmHash.slice(0, 16) + '…',
+                doc: jiraHash.slice(0, 16) + '…',
+                note: ok ? `✓ Хеші збігаються — ${jiraFilename}` : `✗ Хеші відрізняються! CRM та Jira мають різні файли`,
+                crmArtUrl,
+                jiraArtUrl,
+            };
+        } catch (e) {
+            return { label: 'Art (SHA-256)', status: 'warn', note: `Не вдалось порівняти: ${e}` };
+        }
     }
 
     // ================================================================
     //  JIRA INTEGRATION
     // ================================================================
 
-    function jiraApiFetch(url) {
+    function jiraGet(url) {
         return new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
                 method: 'GET',
@@ -298,46 +340,29 @@
                     try { resolve(JSON.parse(r.responseText)); }
                     catch { reject('Помилка парсингу відповіді Jira'); }
                 },
-                onerror: () => reject('Помилка мережі при запиті до Jira'),
+                onerror: () => reject('Помилка мережі (Jira)'),
             });
         });
     }
 
-    async function chkJiraArt(jiraUrl, day, template) {
-        if (!jiraUrl) return { label: 'Jira Art', status: 'skip', note: 'Jira URL не вказано' };
+    async function fetchJiraArt(jiraUrl, day, artTpl) {
+        if (!jiraUrl) return null;
 
         const keyMatch = jiraUrl.match(/browse\/([A-Z]+-\d+)/i);
-        if (!keyMatch) return { label: 'Jira Art', status: 'fail', note: 'Невірний формат Jira URL' };
+        if (!keyMatch) return null;
 
         const base = jiraUrl.split('/browse/')[0];
-        const issueKey = keyMatch[1];
-
         try {
-            const data = await jiraApiFetch(`${base}/rest/api/2/issue/${issueKey}?fields=attachment,summary`);
+            const data = await jiraGet(`${base}/rest/api/2/issue/${keyMatch[1]}?fields=attachment,summary`);
             const attachments = data.fields?.attachment || [];
 
-            const expected = template.replace('{day}', day) + '.png';
+            const expected = artTpl.replace('{day}', day) + '.png';
             const found = attachments.find(a => a.filename.toLowerCase() === expected.toLowerCase());
 
-            if (!found) {
-                const ftdFiles = attachments.filter(a => /ftd/i.test(a.filename)).map(a => a.filename);
-                return {
-                    label: 'Jira Art',
-                    status: 'fail',
-                    note: `Файл "${expected}" не знайдено в Jira`,
-                    jiraFiles: ftdFiles.length ? ftdFiles : attachments.map(a => a.filename),
-                };
-            }
-
-            return {
-                label: 'Jira Art',
-                status: 'pass',
-                note: `✓ ${found.filename} (${Math.round(found.size / 1024)} KB)`,
-                artUrl: found.content,
-                filename: found.filename,
-            };
-        } catch (e) {
-            return { label: 'Jira Art', status: 'error', note: String(e) };
+            return found ? { url: found.content, filename: found.filename, size: found.size, allFiles: attachments.map(a => a.filename) }
+                         : { url: null, filename: null, allFiles: attachments.map(a => a.filename) };
+        } catch {
+            return null;
         }
     }
 
@@ -350,20 +375,21 @@
             position: fixed; bottom: 24px; right: 24px; z-index: 999999;
             background: #2563eb; color: #fff; border: none; border-radius: 50%;
             width: 52px; height: 52px; font-size: 22px; cursor: pointer;
-            box-shadow: 0 4px 16px rgba(0,0,0,.4);
-            transition: transform .15s;
+            box-shadow: 0 4px 16px rgba(0,0,0,.4); transition: transform .15s;
         }
         #qa-btn:hover { transform: scale(1.1); }
         #qa-panel {
-            position: fixed; top: 16px; right: 16px; width: 480px; max-height: 92vh;
+            position: fixed; top: 16px; right: 16px; width: 490px; max-height: 92vh;
             background: #1e1e2e; color: #cdd6f4; border-radius: 14px;
             box-shadow: 0 8px 40px rgba(0,0,0,.6); z-index: 999998;
             display: flex; flex-direction: column; font-family: 'Consolas', monospace;
             font-size: 12px; overflow: hidden;
         }
         #qa-panel.hidden { display: none; }
-        .qh { background: #313244; padding: 12px 16px; font-weight: 700; font-size: 14px;
-              display: flex; justify-content: space-between; align-items: center; flex-shrink: 0; }
+        .qh {
+            background: #313244; padding: 12px 16px; font-weight: 700; font-size: 14px;
+            display: flex; justify-content: space-between; align-items: center; flex-shrink: 0;
+        }
         .qh-close { cursor: pointer; opacity: .6; font-size: 18px; line-height: 1; }
         .qh-close:hover { opacity: 1; }
         .qb { padding: 12px; overflow-y: auto; flex: 1; }
@@ -394,21 +420,29 @@
         .qbadge.pass { background: #a6e3a1; color: #1e1e2e; }
         .qbadge.fail { background: #f38ba8; color: #1e1e2e; }
         .qbadge.warn { background: #fab387; color: #1e1e2e; }
-        .qbadge.skip,.qbadge.error { background: #6c7086; color: #fff; }
+        .qbadge.skip, .qbadge.error { background: #6c7086; color: #fff; }
         .qrow { display: flex; gap: 6px; margin-top: 4px; }
         .qcol { flex: 1; min-width: 0; }
         .qcol-lbl { font-size: 10px; opacity: .55; margin-bottom: 2px; }
-        .qcol-val { background: #1e1e2e; border-radius: 4px; padding: 4px 7px; font-size: 11px; word-break: break-all; }
-        .qnote { margin-top: 6px; font-size: 11px; opacity: .7; }
+        .qcol-val {
+            background: #1e1e2e; border-radius: 4px; padding: 4px 7px;
+            font-size: 11px; word-break: break-all;
+        }
+        .qnote { margin-top: 6px; font-size: 11px; opacity: .75; }
         .qphrase { display: flex; align-items: flex-start; gap: 6px; margin-top: 3px; font-size: 11px; }
         .qphrase-ic { flex-shrink: 0; width: 14px; }
-        .qart { display: flex; gap: 8px; margin-top: 8px; }
-        .qart img { max-width: 100%; border-radius: 5px; border: 1px solid #45475a; }
+        .qpreviews { display: flex; gap: 8px; margin-top: 8px; }
+        .qpreviews > div { flex: 1; }
+        .qpreviews img { max-width: 100%; border-radius: 5px; border: 2px solid #45475a; display: block; }
+        .qpreviews img.match { border-color: #a6e3a1; }
+        .qpreviews img.mismatch { border-color: #f38ba8; }
         .qfiles { margin-top: 5px; font-size: 11px; opacity: .65; }
-        .qmatch { background: #313244; border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; font-size: 11px; }
+        .qmatch {
+            background: #313244; border-radius: 6px; padding: 8px 10px;
+            margin-bottom: 10px; font-size: 11px;
+        }
         .qmatch strong { color: #89b4fa; }
-        .qerr { color: #f38ba8; padding: 8px; font-size: 12px; }
-        .qinfo { color: #a6e3a1; padding: 8px; font-size: 12px; }
+        .qsummary { font-weight: 700; padding: 6px 2px; font-size: 13px; margin-bottom: 4px; }
     `);
 
     // ================================================================
@@ -439,8 +473,13 @@
             ).join('');
         }
 
-        if (c.artUrl) {
-            html += `<div class="qart"><div><div class="qcol-lbl">Jira: ${esc(c.filename)}</div><img src="${esc(c.artUrl)}" /></div></div>`;
+        // Art previews side by side
+        if (c.crmArtUrl || c.jiraArtUrl) {
+            const cls = c.status === 'pass' ? 'match' : 'mismatch';
+            html += '<div class="qpreviews">';
+            if (c.crmArtUrl) html += `<div><div class="qcol-lbl">CRM</div><img src="${esc(c.crmArtUrl)}" class="${cls}" /></div>`;
+            if (c.jiraArtUrl) html += `<div><div class="qcol-lbl">Jira</div><img src="${esc(c.jiraArtUrl)}" class="${cls}" /></div>`;
+            html += '</div>';
         }
 
         if (c.jiraFiles?.length) {
@@ -466,16 +505,16 @@
     panel.classList.add('hidden');
     panel.innerHTML = `
         <div class="qh">
-            <span>🔍 CRM QA Checker</span>
+            <span>🔍 CRM QA Checker v4</span>
             <span class="qh-close" id="qa-x">✕</span>
         </div>
         <div class="qb">
             <div class="qig">
-                <label>Текст з документу — вставити один або кілька блоків (розділювач: =======)</label>
-                <textarea id="qa-doc" rows="7" placeholder="::Tags: s_your,t_%_1high_st_wag&#10;::Segment: Day 2 Monday (Count of deposits = 1)&#10;::Subject: {username}, 100% on deposit for you&#10;::preheader: Activate the offer now!&#10;::text: Congratulations! You've been credited...&#10;=======&#10;::Tags: s_take,..."></textarea>
+                <label>Текст з документу — один або кілька блоків (розділювач: =======)</label>
+                <textarea id="qa-doc" rows="7" placeholder="::Tags: s_your,t_%_1high_st_wag&#10;::Segment: Day 2 Monday (Count of deposits = 1)&#10;::Subject: {username}, 100% on deposit for you&#10;::preheader: Activate the offer now!&#10;::text: Congratulations! ...&#10;=======&#10;::Tags: s_take,..."></textarea>
             </div>
             <div class="qig">
-                <label>Jira URL (для перевірки арту)</label>
+                <label>Jira URL</label>
                 <input id="qa-jira" type="text" placeholder="https://jira7.l0l0.co/browse/DES-37391" />
             </div>
             <div class="qig">
@@ -491,7 +530,7 @@
     btn.addEventListener('click', () => panel.classList.toggle('hidden'));
     document.getElementById('qa-x').addEventListener('click', () => panel.classList.add('hidden'));
 
-    // Persist values across page loads
+    // Persist across page loads
     const docTA = document.getElementById('qa-doc');
     const jiraIn = document.getElementById('qa-jira');
     const artTplIn = document.getElementById('qa-art-tpl');
@@ -505,7 +544,7 @@
     artTplIn.addEventListener('input', () => GM_setValue('qa_art_tpl', artTplIn.value));
 
     // ================================================================
-    //  RUN
+    //  RUN QA
     // ================================================================
 
     document.getElementById('qa-run').addEventListener('click', async () => {
@@ -520,98 +559,124 @@
             const artTpl = artTplIn.value.trim() || 'FTD-2({day})';
 
             if (!rawDoc) {
-                out.innerHTML = '<div class="qerr">⚠ Вставте текст документу</div>';
+                out.innerHTML = '<div style="color:#f38ba8;padding:8px">⚠ Вставте текст документу</div>';
                 return;
             }
 
             const page = readCurrentPage();
             if (page.type === 'unknown') {
-                out.innerHTML = '<div class="qerr">⚠ Невідомий тип сторінки</div>';
+                out.innerHTML = '<div style="color:#f38ba8;padding:8px">⚠ Невідомий тип сторінки</div>';
                 return;
             }
 
             const blocks = parseDocBlocks(rawDoc);
             if (!blocks.length) {
-                out.innerHTML = '<div class="qerr">⚠ Не вдалось розпарсити документ</div>';
+                out.innerHTML = '<div style="color:#f38ba8;padding:8px">⚠ Не вдалось розпарсити документ</div>';
                 return;
             }
 
             const day = parseDayFromText(page.name);
             if (!day) {
-                out.innerHTML = `<div class="qerr">⚠ Не вдалось визначити день з назви: "${esc(page.name)}"</div>`;
+                out.innerHTML = `<div style="color:#fab387;padding:8px">⚠ Не вдалось визначити день з назви: "${esc(page.name)}"</div>`;
                 return;
             }
 
             const block = findBlock(blocks, day, page.tags || '');
             if (!block) {
-                out.innerHTML = `<div class="qerr">✗ Блок для дня "${day}" з тегами "${esc(page.tags)}" не знайдено</div>`;
+                out.innerHTML = `<div style="color:#f38ba8;padding:8px">✗ Блок для дня "${day}" з тегами "${esc(page.tags)}" не знайдено</div>`;
                 return;
             }
 
-            // Show matched block info
-            let html = `<div class="qmatch">
-                <strong>Знайдений блок:</strong> ${esc(block.segment || '—')}<br>
-                <strong>Теги:</strong> ${esc(block.tags || '—')}<br>
-                <strong>День:</strong> ${day} | <strong>Тип:</strong> ${page.type}
-            </div>`;
+            // Fetch Jira art info while building checks
+            const jiraArtPromise = jiraUrl ? fetchJiraArt(jiraUrl, day, artTpl) : Promise.resolve(null);
 
             const checks = [];
 
-            // Tags
+            // 1. Tags
             checks.push(chkTags(page.tags || '', block.tags || ''));
 
-            // Subject / Title (depending on type)
+            // 2. Subject / Title
             if (page.type === 'email') {
                 checks.push(chkSubject(page.subject || '', block.subject || '', 'Subject en'));
             } else if (page.type === 'push') {
                 checks.push(chkSubject(page.title || '', block.subject || block.title || '', 'Title en'));
             }
 
-            // Preheader (email only)
+            // 3. Preheader — show for manual check (usually hidden text in HTML)
             if (page.type === 'email' && block.preheader) {
-                // Preheader is usually in the body HTML as hidden text
-                // We report it as info for manual check
                 checks.push({
-                    label: 'Preheader (ручна перевірка)',
+                    label: 'Preheader',
                     status: 'warn',
                     doc: block.preheader,
-                    note: 'Порівняйте preheader вручну — він може бути прихований у HTML',
+                    note: 'Перевір preheader вручну — він прихований у HTML темплейту',
                 });
             }
 
-            // Body / Message text
-            const crmBodyText = page.type === 'email' ? page.bodyText : (page.message || page.text || '');
+            // 4. Body text — strip ALL macros from both sides before comparing
+            const crmBodyText = page.bodyText || page.message || page.text || '';
             const docBodyText = block.text || '';
             if (crmBodyText && docBodyText) {
                 checks.push(chkText(crmBodyText, docBodyText, 'Body text'));
             } else if (!crmBodyText) {
-                checks.push({ label: 'Body text', status: 'warn', note: 'Не вдалось зчитати текст з CRM' });
+                checks.push({ label: 'Body text', status: 'warn', note: 'Не вдалось зчитати текст з CRM (CKEditor ще не завантажений?)' });
             }
 
-            // Art filename check
-            const artValue = page.imgName || page.artSrc || '';
-            if (artValue) {
-                checks.push(chkArtFilename(artValue, day, artTpl));
-            } else if (page.type === 'push') {
-                checks.push({ label: 'Art filename', status: 'warn', note: 'Поле img_name порожнє або не знайдено' });
+            // 5. Art checks
+            const jiraArt = await jiraArtPromise;
+
+            if (page.type === 'push') {
+                // Push: compare img_name filename with expected
+                checks.push(chkArtFilename(page.imgName || '', day, artTpl));
+
+                // Also show Jira art info
+                if (jiraArt) {
+                    checks.push(jiraArt.url
+                        ? { label: 'Jira Art', status: 'pass', note: `✓ ${jiraArt.filename} (${Math.round(jiraArt.size / 1024)} KB)`, jiraArtUrl: jiraArt.url }
+                        : { label: 'Jira Art', status: 'fail', note: `Файл FTD-2(${day}).png не знайдено в Jira`, jiraFiles: jiraArt.allFiles }
+                    );
+                }
+            } else if (page.type === 'email') {
+                // Email: hash compare CRM art vs Jira art
+                if (jiraArt) {
+                    if (!jiraArt.url) {
+                        checks.push({
+                            label: 'Art (Jira)',
+                            status: 'fail',
+                            note: `Файл FTD-2(${day}).png не знайдено в Jira`,
+                            jiraFiles: jiraArt.allFiles,
+                        });
+                    } else {
+                        // Hash compare
+                        const hashCheck = await chkArtHash(page.artUrl, jiraArt.url, jiraArt.filename);
+                        checks.push(hashCheck);
+                    }
+                } else if (!jiraUrl) {
+                    // No Jira URL — just show the art from CRM
+                    if (page.artUrl) {
+                        checks.push({ label: 'Art (CRM)', status: 'warn', note: 'Jira URL не вказано — перевір арт візуально', crmArtUrl: page.artUrl });
+                    } else {
+                        checks.push({ label: 'Art (CRM)', status: 'warn', note: 'Арт не знайдено в тілі темплейту' });
+                    }
+                }
             }
 
-            // Jira art (async)
-            const jiraCheck = await chkJiraArt(jiraUrl, day, artTpl);
-            checks.push(jiraCheck);
+            // Build output
+            const failed = checks.filter(c => c.status === 'fail').length;
+            const passed = checks.filter(c => c.status === 'pass').length;
+            const summaryColor = failed > 0 ? '#f38ba8' : passed === checks.length ? '#a6e3a1' : '#fab387';
 
+            let html = `<div class="qmatch">
+                <strong>Блок:</strong> ${esc(block.segment || '—')}<br>
+                <strong>Теги:</strong> ${esc(block.tags || '—')} &nbsp;|&nbsp; <strong>День:</strong> ${day} &nbsp;|&nbsp; <strong>Тип:</strong> ${page.type}
+            </div>`;
+            html += `<div class="qsummary" style="color:${summaryColor}">
+                ${failed > 0 ? `✗ ${failed} помилок` : '✓ Все OK'} &nbsp;·&nbsp; ${passed}/${checks.length} перевірок пройдено
+            </div>`;
             html += checks.map(renderCheck).join('');
 
-            // Summary line
-            const total = checks.length;
-            const passed = checks.filter(c => c.status === 'pass').length;
-            const failed = checks.filter(c => c.status === 'fail').length;
-            const summaryColor = failed > 0 ? '#f38ba8' : passed === total ? '#a6e3a1' : '#fab387';
-            html = `<div style="color:${summaryColor};font-weight:700;padding:6px 2px;font-size:13px">
-                ${failed > 0 ? `✗ ${failed} помилок` : '✓ Все OK'} | ${passed}/${total} пройдено
-            </div>` + html;
-
             out.innerHTML = html;
+        } catch (e) {
+            out.innerHTML = `<div style="color:#f38ba8;padding:8px">⚠ Помилка: ${esc(String(e))}</div>`;
         } finally {
             runBtn.disabled = false;
         }
